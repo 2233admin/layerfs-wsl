@@ -16,15 +16,15 @@ import { type FileHandle, mkdir, open, readdir, readFile, rename, stat, unlink, 
 import * as path from "node:path";
 import type { ExtensionAPI, ReadonlySessionManager } from "@oh-my-pi/pi-coding-agent";
 
-const BRIDGE = "/opt/layerfs-wsl/lfs-wsl.sh";
-const ROOT = "/root/layerfs-wsl";
+const BRIDGE = "/opt/layerfs-wsl/lfs-wsl-v1.1-staged.sh";
+const ROOT = "/root/layerfs-wsl-updated-20261030";
 const TRACES = `${ROOT}/traces`;
 const DEFAULT_DISTRO = "layerfs-lab";
-/** The SDK guide in the bridge's core checkout (LFSB_CHECKOUT default /root/layerfs-next). */
-const SKILL = "/root/layerfs-next/.agents/skills/layerfs-js-sdk/SKILL.md";
+/** The SDK guide matching the v1.1 bridge's checkout. */
+const SKILL = "/root/layerfs-updated-20261030/.agents/skills/layerfs-js-sdk/SKILL.md";
 /** Characters kept per output stream; the rest is cut from the middle. */
 const STREAM_LIMIT = 60_000;
-/** The SDK cuts trace step labels to this many characters (sdk/js/src/trace.js). */
+/** The SDK cuts trace step labels to this many characters (api/agent/src/trace.js). */
 const STEP_LIMIT = 200;
 /** Custom session entry of one traced LayerFS call. */
 const CALL_ENTRY = "layerfs-wsl.call";
@@ -406,33 +406,37 @@ function claim(tail: Tail, project: string, toolCallId: string): CallRecord[] {
 
 // ---- tool calls ---------------------------------------------------------------
 
-const LAYERFS_DESCRIPTION = `Run one LayerFS CLI command (DSH's lfs.js) on the LayerFS project bound to this folder (.omp/layerfs.json). The project's files live in LayerFS, not in the local folder.
-\`args\` is the argv, one element per argument (no shell quoting):
-  status                          project and its Branches
-  log <branch> [n]                newest Commits of a Branch
-  ls <ref> [path]                 list a folder (default /)
-  cat <ref> <path>                print a file
-  grep <ref> <pattern> [path]     search
-  diff <a> <b>                    files that differ between two Branches
-  fork <name> [from]              new Branch (from main by default)
-  write <branch> <path> [msg]     file content from \`stdin\`, one Commit
-  run <branch> <command> [msg]    run the bash command in a new Workspace of the Branch (cwd = project root) and Commit what it changed; add --discard to keep nothing
-A ref is main, a Branch, a Commit id or a Layer id; paths are absolute (/src/lib.rs). main is read-only: fork a Branch, work on it, then merge and publish with layerfs_script. A refusal prints \`<Code>: <message>\` and exits 2.`;
+const LAYERFS_DESCRIPTION = `Run one official LayerFS CLI command on the LayerFS project bound to this folder (.omp/layerfs.json). The project's files live in LayerFS, not in the local folder.
+\`args\` is argv, one element per argument (no shell quoting):
+  project list_branches                 project Branches
+  branch list_commits <branch>           newest Commits
+  fs list <ref> <path>                   list a folder
+  fs read <ref> <path>                   read a file
+  fs grep <ref> <pattern> [path]          search files
+  branch diff_branches <a> <b>           compare Branches
+  branch fork <name> [from]              create a Branch
+  fs write <branch> <path> --stdin       write standard input
+  sandbox create                        start a Sandbox
+  workspace mount <sandbox> <branch>     mount in that Sandbox
+  workspace exec <sandbox:path> <cmd>    execute a command
+  workspace unmount <sandbox:path>       unmount a Workspace
+Use ["help", "<family>", "<call>"] for exact arguments. main is read-only: fork before writes or mounts. Merge and publish are explicit branch calls. Exit 2 is usage error; 125 is a LayerFS refusal. Exec with --stream returns the command's exit code.`;
 
 function scriptDescription(): string {
-	return `Run a Node ES module against the LayerFS JS SDK for this folder's LayerFS project (.omp/layerfs.json) — for what the layerfs CLI lacks: merge, publish, fs.edit/fs.apply, longer Workspace sessions.
+	return `Run a Node ES module against the current LayerFS JS SDK for this folder's project (.omp/layerfs.json), for multi-call file changes and Workspace lifecycles.
 Rules:
-- Load the SDK with \`const { LayerFS } = await import(process.env.DSH_LAYERFS_SDK);\` and open \`new LayerFS(process.env.DSH_LAYERFS_PROJECT)\`.
+- Load \`const { LayerFS } = await import(process.env.DSH_LAYERFS_SDK);\` and open \`await LayerFS.open(process.env.DSH_LAYERFS_PROJECT)\`.
 - main is read-only: fork a Branch, change it, commit, then branch.merge and branch.publish.
 - Unmount every Workspace you mount in a finally block, and end with \`await lf.close()\`.
 - Print what you need (console.log); a thrown error or nonzero exit is a tool error.
 Template:
 \`\`\`js
 const { LayerFS } = await import(process.env.DSH_LAYERFS_SDK);
-const lf = new LayerFS(process.env.DSH_LAYERFS_PROJECT);
+const lf = await LayerFS.open(process.env.DSH_LAYERFS_PROJECT);
 try {
   // await lf.fs.write("my-branch", "/src/lib.rs", text, "message");     // one Commit, no Workspace
-  const ws = await lf.workspace.mount("my-branch");
+  const { sandbox } = await lf.sandbox.create();
+  const ws = await lf.workspace.mount(sandbox, "my-branch");
   try {
     const r = await lf.workspace.exec(ws, "cargo test");                  // { exitCode, stdout, stderr }
     console.log(r.exitCode, r.stdout, r.stderr);
@@ -446,24 +450,36 @@ try {
   await lf.close();
 }
 \`\`\`
-Full SDK guide (read before non-trivial work): ${uncPath(DEFAULT_DISTRO, SKILL)} and the references/ folder beside it (methods/project.md, branch.md, workspace.md, fs-read.md, fs-write.md). When the binding names another distro, replace "${DEFAULT_DISTRO}" in that path.`;
+Full SDK guide (read before non-trivial work): ${uncPath(DEFAULT_DISTRO, SKILL)} and its references/ folder. The SDK uses LAYERFS_* settings supplied by the bridge. DSH_LAYERFS_SDK and DSH_LAYERFS_PROJECT name the module and bound project for scripts. Use DSH_LAYERFS_BACKEND for the matching backend module (LayerFSBackend.of(lf)). When the binding names another distro, replace "${DEFAULT_DISTRO}" in that path.`;
 }
 
 // ---- approval ------------------------------------------------------------------
 
 type Tier = "read" | "write" | "exec";
 
-/** Approval tier of each `layerfs` subcommand; any other argv is `exec`. */
+/** Only known non-mutating calls bypass exec approval; unknown argv fail closed. */
 const SUBCOMMAND_TIER: Record<string, Tier> = {
-	status: "read",
-	log: "read",
-	ls: "read",
-	cat: "read",
-	grep: "read",
-	diff: "read",
-	fork: "write",
-	write: "write",
-	run: "exec",
+	"project.list_branches": "read",
+	"project.list_sandboxes": "read",
+	"branch.list_commits": "read",
+	"branch.diff_branches": "read",
+	"branch.diff_commits": "read",
+	"fs.read": "read",
+	"fs.list": "read",
+	"fs.grep": "read",
+	"fs.glob": "read",
+	"fs.diff_files": "read",
+	"sandbox.list_workspaces": "read",
+	"branch.fork": "write",
+	"branch.merge": "write",
+	"branch.publish": "write",
+	"fs.write": "write",
+	"fs.edit": "write",
+	"fs.apply": "write",
+	"fs.mkdir": "write",
+	"fs.mv": "write",
+	"fs.cp": "write",
+	"fs.rm": "write",
 };
 /** Lines of a `layerfs_script` source shown in its approval prompt. */
 const SCRIPT_PREVIEW_LINES = 40;
@@ -475,8 +491,13 @@ function cliArgv(args: unknown): unknown[] {
 }
 
 function cliTier(args: unknown): Tier {
-	const sub = cliArgv(args)[0];
-	return typeof sub === "string" && Object.hasOwn(SUBCOMMAND_TIER, sub) ? SUBCOMMAND_TIER[sub] : "exec";
+	const argv = cliArgv(args);
+	// Changing the bound project is not a read-only operation in this integration.
+	if (argv.some((arg) => typeof arg === "string" && /^--project(?:=|$)/.test(arg))) return "exec";
+	const [family, call] = argv;
+	if (family === "help" || family === "--help" || family === "--version") return "read";
+	if (typeof family !== "string" || typeof call !== "string") return "exec";
+	return SUBCOMMAND_TIER[`${family}.${call.replaceAll("-", "_")}`] ?? "exec";
 }
 
 function projectDetail(cwd: string): string {
@@ -488,41 +509,9 @@ function projectDetail(cwd: string): string {
 	}
 }
 
-/** Approval prompt lines of a `layerfs` call: project, subcommand, its Branch or ref, and for `run` the command. */
+/** Shows the complete new CLI argv, including target, command and flags. */
 function cliDetails(cwd: string, args: unknown): string[] {
-	const argv = cliArgv(args).map(String);
-	const [sub = "", ...rest] = argv;
-	// lfs.js drops `--discard` wherever it stands; every other argument is positional.
-	const [first = "?", second] = rest.filter((a) => a !== "--discard");
-	const lines = [projectDetail(cwd), `Subcommand: ${sub || "(none)"}`];
-	switch (sub) {
-		case "status":
-			break;
-		case "run":
-			lines.push(`Branch: ${first}`, `Command: ${second ?? "?"}`);
-			if (rest.includes("--discard")) lines.push("Keeps nothing (--discard)");
-			break;
-		case "fork":
-			lines.push(`Branch: ${first} (from ${second ?? "main"})`);
-			break;
-		case "write":
-			lines.push(`Branch: ${first}`, `Path: ${second ?? "?"}`);
-			break;
-		case "log":
-			lines.push(`Branch: ${first}`);
-			break;
-		case "diff":
-			lines.push(`Branches: ${first} ${second ?? "?"}`);
-			break;
-		case "ls":
-		case "cat":
-		case "grep":
-			lines.push(`Ref: ${first}`);
-			break;
-		default:
-			lines.push(`Arguments: ${JSON.stringify(argv)}`);
-	}
-	return lines;
+	return [projectDetail(cwd), `Arguments: ${JSON.stringify(cliArgv(args))}`];
 }
 
 /** Approval prompt lines of a `layerfs_script` call: project and the script's first lines. */
@@ -717,8 +706,8 @@ export default function layerfs(pi: ExtensionAPI) {
 
 	// Explicit schema type arguments: registerTool does not infer them from a zod schema.
 	const cliParams = z.object({
-		args: z.array(z.string()).min(1).describe('lfs.js argv, e.g. ["status"] or ["run", "feat", "cargo test"]'),
-		stdin: z.string().optional().describe("standard input (file content for `write`)"),
+		args: z.array(z.string()).min(1).describe('LayerFS CLI argv, e.g. ["project", "list_branches"] or ["fs", "read", "feature", "/README.md"]'),
+		stdin: z.string().optional().describe("standard input (fs write --stdin)"),
 	});
 	pi.registerTool<typeof cliParams>({
 		name: "layerfs",
@@ -799,7 +788,7 @@ export default function layerfs(pi: ExtensionAPI) {
 					const b = readBinding(ctx.cwd);
 					const trace = traceId(b.project, ctx);
 					await writeLineage(b.distro, trace, ctx);
-					const r = await bridge(b.distro, ["cli", b.project, trace, "--", "status"]);
+					const r = await bridge(b.distro, ["cli", b.project, trace, "--", "project", "list_branches"]);
 					show(format(r), r.code === 0);
 				} else if (sub === "down") {
 					const b = readBinding(ctx.cwd);
