@@ -5,6 +5,34 @@ that can run a command. Agents fork Branches, run commands in Workspaces, commit
 publish. DSH has its own LayerFS integration (`dsh-layerfs`, with its own Windows route);
 this is a third-party project for the others, not part of LayerFS.
 
+## OMP with LayerFS 2.0
+
+For an existing project, set `<cwd>/.omp/layerfs.json` to
+`{"runtime":2,"distro":"my-wsl","project":"store/project"}`. Restart OMP after changing the binding.
+The WSL user `layerfs` must own the LayerFS home. Install the 2.0 CLI in `/opt/layerfs/bin`,
+its daemon in `/opt/layerfs/bundle/linux-<arch>/`, Node in `/usr/local/bin` and the matching
+`@layerfs/node` package in `/opt/layerfs/sdk`. OMP sets `LAYERFS_BUILD=/opt/layerfs` so the
+embedded SDK finds that daemon instead of looking beside Node when mounting a workspace.
+This path does not require Docker, a client image or the legacy bridge.
+
+- `layerfs` takes argv without the project, for example `["file","read","main","/Cargo.toml"]`.
+  Send `file write` content as `stdin`. `workspace mount` takes a branch and `--host` or a sandbox;
+  `workspace exec` takes the returned handle and a single command. Use `--stream` for the child's exit status.
+- `layerfs_script` runs a Node ES module on the WSL host. Import `lf` from `@layerfs/node`,
+  pass `process.env.DSH_LAYERFS_PROJECT` as the project and call `await lf.close()` in `finally`.
+  Treat scripts and host workspaces as shell access to the WSL account, not project isolation.
+- `/layerfs status`, `projects`, `log [n]`, `agents` and `export <absolute-linux-dir>` use native
+  branches, project listing, call history, mounted workspaces and export. Docker lifecycle commands
+  are unavailable for this binding. `LAYERFS_CALLER` identifies the OMP session.
+
+For a Windows-native check, use `project export /home/layerfs/<new-dir> --at <commit> --detail`
+and verify the returned commit. In `layerfs_script`, launch the Windows executable from Node
+with the exported Linux directory as `cwd` and put build output on a Windows drive. A host
+workspace uses FUSE, which Windows tools may not see. `workspace exec` runs through the
+Linux daemon and may lack WSL interop.
+
+## Docker image bindings (legacy)
+
 Nothing here ports LayerFS to Windows. The unmodified LayerFS JS SDK runs in Linux, in a WSL 2
 distro, in one client container per project (`lfsb-<project>`, Store volume
 `lfsb-<project>-store`). Each agent call is one `docker exec` into it that runs DSH's `lfs.js`
